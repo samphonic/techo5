@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 )
@@ -37,6 +38,9 @@ type lovelaceSource struct {
 	mu       sync.Mutex
 	sects    [][]node
 	fallback *roomsSource
+	// roomNodes are its sections as rooms, compiled only while Dashboard as is Rooms (config's
+	// Dashboard.Rooms), which reads the dashboard again when it changes.
+	roomNodes []roomNode
 }
 
 func newLovelace(path string) *lovelaceSource {
@@ -64,7 +68,7 @@ func (l *lovelaceSource) load(ctx context.Context, live *hass.Live) (needs, erro
 		fb := &roomsSource{}
 		need, err := fb.load(ctx, live)
 		l.mu.Lock()
-		l.sects, l.fallback = nil, fb
+		l.sects, l.fallback, l.roomNodes = nil, fb, nil
 		l.mu.Unlock()
 		return need, err
 	}
@@ -77,12 +81,19 @@ func (l *lovelaceSource) load(ctx context.Context, live *hass.Live) (needs, erro
 
 	c := &compiler{seen: map[string]bool{}, need: needs{graphs: map[string]int{}}}
 	var sects [][]node
+	var rooms []roomNode
+	asRooms := config.Get().Dashboard.Rooms
 	if b := c.badges(view["badges"]); b != nil {
 		sects = append(sects, []node{b})
 	}
 	if sections, ok := view["sections"].([]any); ok {
 		for _, s := range sections {
 			if sm, ok := s.(raw); ok {
+				if asRooms {
+					if r := c.roomOf(sm); r != nil {
+						rooms = append(rooms, *r)
+					}
+				}
 				nodes := c.cards(sm["cards"])
 				if len(nodes) == 0 {
 					continue
@@ -111,7 +122,7 @@ func (l *lovelaceSource) load(ctx context.Context, live *hass.Live) (needs, erro
 		}
 	}
 	l.mu.Lock()
-	l.sects, l.fallback = sects, nil
+	l.sects, l.fallback, l.roomNodes = sects, nil, rooms
 	l.mu.Unlock()
 	return c.need, nil
 }
