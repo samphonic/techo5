@@ -39,8 +39,8 @@ type lovelaceSource struct {
 	mu       sync.Mutex
 	sects    [][]node
 	fallback *roomsSource
-	// roomNodes are its sections as rooms, compiled only while Dashboard as is Rooms (config's
-	// Dashboard.AsRooms), which reads the dashboard again when it changes.
+	// roomNodes are its sections as rooms, compiled only while the drawn layout is Rooms (config's
+	// Dashboard.AsRooms); choosing it reads the dashboard again.
 	roomNodes []roomNode
 	here      string // the area this device is in, for the room the page starts on
 }
