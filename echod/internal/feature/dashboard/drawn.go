@@ -242,8 +242,11 @@ type Element struct {
 // Drawn is the page as it stands.
 type Drawn struct {
 	Sections []Section
-	Theme    Theme
-	Problem  string
+	// Rooms is the page a room at a time, while Dashboard as is Rooms and the dashboard has any (a
+	// section with a heading card); empty, the page is drawn as Sections.
+	Rooms   []Room
+	Theme   Theme
+	Problem string
 	// Connect is a Problem that is the device having no access to Home Assistant: the screen offers
 	// the way to the setup page's Connect to Home Assistant with it (#567).
 	Connect bool
@@ -263,12 +266,20 @@ type needs struct {
 	precision map[string]int
 	listing   []hass.Registered
 	forecasts []forecastWant
+	// clock is a card shown only at some times (a time condition): the page is looked at again each
+	// minute, as nothing from Home Assistant says when its time comes.
+	clock bool
 }
 
 // forecastWant is a weather entity's forecast of a kind (daily, hourly, twice_daily) a card shows.
 type forecastWant struct{ entity, kind string }
 
 func (w forecastWant) key() string { return w.entity + "|" + w.kind }
+
+// roomSource is a source that can be drawn a room at a time: one of Home Assistant's dashboards.
+type roomSource interface {
+	rooms(l look) []Room
+}
 
 // look is everything a source draws from.
 type look struct {
@@ -287,6 +298,8 @@ type look struct {
 	// room is the heading the cards are under in their section, often a room: an entity's own name
 	// is shown without it in front, as on the Rooms dashboard (withoutRoom).
 	room string
+	// now is the time the page is drawn at, for a card shown only at some times; zero for the clock's.
+	now time.Time
 }
 
 // source is where a drawn dashboard comes from.
@@ -314,6 +327,9 @@ type session struct {
 	states   map[string]hass.LiveEntity
 	rendered map[int]string
 	pending  map[string]pending
+	// levels is the entities with a level call on its way, each with the newest level asked since
+	// (nil for none): callLevel's.
+	levels   map[string]*levelAsk
 	history  map[string][]point
 	graphs   map[string]int // entity to hours shown, for trimming its history
 	pictures map[string]shot
@@ -687,7 +703,7 @@ func (f *Feature) SetLevel(a Adjust, v float64) {
 		return
 	}
 	// A player's volume says nothing about whether it is playing: the tile keeps that.
-	s.call(a.Entity, domain, service, data, &pending{value: a.Label(v), on: v > a.Min, keepOn: a.Kind == "volume",
+	s.callLevel(a.Entity, levelAsk{domain, service, data}, &pending{value: a.Label(v), on: v > a.Min, keepOn: a.Kind == "volume",
 		kind: a.Kind, level: v})
 	// Drawn again once the hold is over, so a level Home Assistant never confirmed does not stay on the
 	// bar until something else redraws the page.
@@ -704,6 +720,64 @@ func (f *Feature) SetLevel(a Adjust, v float64) {
 // call runs a service for a tile, showing what it asked for until Home Assistant says otherwise.
 func (s *session) call(entity, domain, service string, data map[string]any, p *pending) {
 	s.callVia(entity, domain, service, data, p, nil)
+}
+
+// levelAsk is a level call: the service and what it is given.
+type levelAsk struct {
+	domain, service string
+	data            map[string]any
+}
+
+// callLevel is call for a level: one call to an entity's level at a time, and only the newest asked
+// since waiting behind it. A dial sends its level as it turns, and calls each on a goroutine of its
+// own can reach Home Assistant in either order: an older level landing last would leave the light
+// where the finger had already left it, and the levels in between are past by the time they could go.
+func (s *session) callLevel(entity string, ask levelAsk, p *pending) {
+	s.mu.Lock()
+	live := s.live
+	s.asked(entity, p)
+	_, busy := s.levels[entity]
+	if live != nil {
+		if s.levels == nil {
+			s.levels = map[string]*levelAsk{}
+		}
+		if busy {
+			s.levels[entity] = &ask
+		} else {
+			s.levels[entity] = nil
+		}
+	}
+	s.mu.Unlock()
+	s.publish()
+	if live == nil || busy {
+		return
+	}
+	go func() {
+		for {
+			ctx, cancel := context.WithTimeout(context.Background(), tapWait(ask.domain, ask.service))
+			err := callService(live, ctx, ask.domain, ask.service, ask.data)
+			cancel()
+			s.mu.Lock()
+			next := s.levels[entity]
+			if next == nil {
+				delete(s.levels, entity)
+			} else {
+				s.levels[entity] = nil
+			}
+			if err != nil && next == nil {
+				delete(s.pending, entity)
+			}
+			s.mu.Unlock()
+			if err != nil {
+				slog.Warn("dashboard: a level failed", "service", ask.domain+"."+ask.service, "err", err)
+				s.publish()
+			}
+			if next == nil {
+				return
+			}
+			ask = *next
+		}
+	}()
 }
 
 // callService runs a service on Home Assistant; a variable so that a test can see what a tap asks for,
@@ -924,6 +998,9 @@ func (s *session) once() error {
 	for _, w := range need.forecasts {
 		s.followForecast(fctx, ctx, live, w)
 	}
+	if need.clock {
+		s.followClock(ctx, live)
+	}
 	// A dashboard saved in Home Assistant's editor is read again: the connection is closed, and run
 	// opens a new one, which loads it as it now is.
 	if l, ok := s.src.(*lovelaceSource); ok {
@@ -991,6 +1068,25 @@ func (s *session) followForecast(subscribing, conn context.Context, live *hass.L
 	})
 }
 
+// followClock draws the page again at the start of each minute while the connection lasts, for the
+// cards a time condition shows: their times are written to the minute, as a rule, and nothing from
+// Home Assistant says when one comes.
+func (s *session) followClock(conn context.Context, live *hass.Live) {
+	safe.Go("dashboard clock", func() {
+		for {
+			now := time.Now()
+			select {
+			case <-conn.Done():
+				return
+			case <-live.Done():
+				return
+			case <-time.After(now.Truncate(time.Minute).Add(time.Minute).Sub(now)):
+			}
+			s.publishSoon()
+		}
+	})
+}
+
 // forecastRead reads a forecast once; a variable so that a test can stand in for Home Assistant.
 var forecastRead = func(live *hass.Live, ctx context.Context, entity, kind string) ([]hass.Day, error) {
 	return live.GetForecast(ctx, entity, kind)
@@ -1047,8 +1143,9 @@ func (s *session) followPrecision(subscribing, conn context.Context, live *hass.
 // publish rebuilds the page from what has arrived, and says there is something new to draw.
 func (s *session) publish() {
 	s.mu.Lock()
-	sections := s.src.sections(look{states: s.states, rendered: s.rendered, history: s.history, pictures: s.pictures,
-		precision: s.precision, width: s.width, ha: s.ha, forecasts: s.forecasts})
+	lk := look{states: s.states, rendered: s.rendered, history: s.history, pictures: s.pictures,
+		precision: s.precision, width: s.width, ha: s.ha, forecasts: s.forecasts, now: time.Now()}
+	sections := s.src.sections(lk)
 	for i := range sections {
 		for j := range sections[i].Blocks {
 			b := &sections[i].Blocks[j]
@@ -1061,6 +1158,18 @@ func (s *session) publish() {
 		}
 	}
 	s.view.Sections = sections
+	s.view.Rooms = nil
+	if r, ok := s.src.(roomSource); ok && config.Get().Dashboard.AsRooms() {
+		s.view.Rooms = r.rooms(lk)
+		for i := range s.view.Rooms {
+			room := &s.view.Rooms[i]
+			for _, tiles := range [][]Tile{room.Modes, room.Big, room.Small} {
+				for k := range tiles {
+					s.pendingOn(&tiles[k])
+				}
+			}
+		}
+	}
 	s.view.Version++
 	if s.hold != nil && s.ready() {
 		s.hold = nil

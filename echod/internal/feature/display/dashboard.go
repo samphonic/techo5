@@ -617,3 +617,6 @@ func (r *renderer) dashboardPage(s scene) {
 		r.staleChip(image.Pt(r.w-r.margin, foot-r.s(12)), true) // its shadow clear of the line too
 	}
 }
+
+// roomMenu is the rooms page's pill. The Show does not draw the rooms page yet.
+func (d *Display) roomMenu() {}
