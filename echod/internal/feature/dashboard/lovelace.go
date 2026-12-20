@@ -40,7 +40,7 @@ type lovelaceSource struct {
 	sects    [][]node
 	fallback *roomsSource
 	// roomNodes are its sections as rooms, compiled only while Dashboard as is Rooms (config's
-	// Dashboard.Rooms), which reads the dashboard again when it changes.
+	// Dashboard.AsRooms), which reads the dashboard again when it changes.
 	roomNodes []roomNode
 	here      string // the area this device is in, for the room the page starts on
 }
@@ -84,7 +84,7 @@ func (l *lovelaceSource) load(ctx context.Context, live *hass.Live) (needs, erro
 	c := &compiler{seen: map[string]bool{}, need: needs{graphs: map[string]int{}}}
 	var sects [][]node
 	var rooms []roomNode
-	asRooms := config.Get().Dashboard.Rooms
+	asRooms := config.Get().Dashboard.AsRooms()
 	if b := c.badges(view["badges"]); b != nil {
 		sects = append(sects, []node{b})
 	}
